@@ -34,21 +34,27 @@ def render_water_effect(
     occluder_gauss=None,
     splash_gauss=None,
     rain_gauss=None,
+    scene_cache=None,
+    occlusion_cache=None,
 ):
     """Render scene, rasterize water Gaussians, shade water, and composite."""
     params = {} if params is None else params
     device = bg.device
-    scene_pkg = render(
-        cam,
-        gaussians,
-        pipe,
-        bg,
-        app_model=None,
-        return_plane=True,
-        return_depth_normal=False,
-    )
-    image_src = scene_pkg["render"].clamp(0.0, 1.0)
-    depth_src = scene_pkg["plane_depth"].squeeze()
+    if scene_cache is None:
+        scene_pkg = render(
+            cam,
+            gaussians,
+            pipe,
+            bg,
+            app_model=None,
+            return_plane=True,
+            return_depth_normal=False,
+        )
+        image_src = scene_pkg["render"].clamp(0.0, 1.0)
+        depth_src = scene_pkg["plane_depth"].squeeze()
+    else:
+        image_src = scene_cache["image_src"]
+        depth_src = scene_cache["depth_src"]
 
     def composite_rain_layer(image, depth):
         rain_alpha_out = torch.zeros_like(depth_src)
@@ -133,7 +139,10 @@ def render_water_effect(
 
     alpha_threshold = float(params.get("alpha_threshold", 0.05))
     occlusion_tolerance = float(params.get("occlusion_tolerance", 0.08))
-    if occluder_gauss is not None:
+    if occlusion_cache is not None:
+        occlusion_depth = occlusion_cache["depth"]
+        occlusion_alpha = occlusion_cache["alpha"]
+    elif occluder_gauss is not None:
         occ_pkg = render_gaussians(
             cam,
             _to_t(occluder_gauss["positions"], device),
@@ -272,4 +281,42 @@ def render_water_effect(
         "occlusion_alpha": occlusion_alpha,
         "splash_alpha": splash_alpha_out,
         "rain_alpha": rain_alpha_out,
+    }
+
+
+def build_scene_cache(cam, gaussians, pipe, bg):
+    """Render static scene inputs once for a fixed camera."""
+    scene_pkg = render(
+        cam,
+        gaussians,
+        pipe,
+        bg,
+        app_model=None,
+        return_plane=True,
+        return_depth_normal=False,
+    )
+    return {
+        "image_src": scene_pkg["render"].clamp(0.0, 1.0).detach(),
+        "depth_src": scene_pkg["plane_depth"].squeeze().detach(),
+    }
+
+
+def build_occlusion_cache(cam, occluder_gauss, bg):
+    """Rasterize static height occluders once for a fixed camera."""
+    if occluder_gauss is None:
+        return None
+    device = bg.device
+    occ_pkg = render_gaussians(
+        cam,
+        _to_t(occluder_gauss["positions"], device),
+        _to_t(occluder_gauss["opacities"], device),
+        _to_t(occluder_gauss["colors"], device),
+        _to_t(occluder_gauss["scales"], device),
+        _to_t(occluder_gauss["rotations"], device),
+        torch.zeros_like(bg),
+        normals_world=_to_t(occluder_gauss["normals_world"], device),
+    )
+    return {
+        "depth": occ_pkg["depth"].squeeze().detach(),
+        "alpha": occ_pkg["alpha"].clamp(0.0, 1.0).detach(),
     }

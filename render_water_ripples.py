@@ -7,6 +7,7 @@ SSR/refraction to determine water pixels.
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from arguments import ModelParams, PipelineParams, get_combined_args
+from utils.graphics_utils import getProjectionMatrix, getWorld2View2
 from rendering.procedural_water import (
     RippleEvent,
     apply_ripples,
@@ -547,6 +549,110 @@ def plane_bbox_from_mask(base_grid, mask=None, fallback_bbox=None):
     return tuple(float(v) for v in base_grid["bbox"])
 
 
+def normalize_np(vec, fallback=None):
+    vec = np.asarray(vec, dtype=np.float64)
+    norm = np.linalg.norm(vec)
+    if norm < 1.0e-9:
+        if fallback is None:
+            fallback = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return normalize_np(fallback)
+    return vec / norm
+
+
+def camera_axes_world(cam):
+    w2c_rot = np.asarray(cam.R, dtype=np.float64).T
+    right = normalize_np(w2c_rot[0], fallback=[1.0, 0.0, 0.0])
+    down = normalize_np(w2c_rot[1], fallback=[0.0, -1.0, 0.0])
+    forward = normalize_np(w2c_rot[2], fallback=[0.0, 0.0, 1.0])
+    return right, down, forward
+
+
+def estimate_motion_pivot(cam, base_grid, pivot_world=None, pivot_height=0.6):
+    if pivot_world is not None:
+        return np.asarray(pivot_world, dtype=np.float64)
+
+    up = normalize_np(base_grid["up"])
+    center = cam.camera_center.detach().cpu().numpy().astype(np.float64)
+    _, _, forward = camera_axes_world(cam)
+    water_level = float(base_grid["water_surface_level"])
+    denom = float(np.dot(forward, up))
+    if abs(denom) > 1.0e-5:
+        t = (water_level - float(np.dot(center, up))) / denom
+        if t > 0.0:
+            return center + t * forward + up * float(pivot_height)
+
+    positions = base_grid["base_positions"]
+    if torch.is_tensor(positions):
+        positions = positions.detach().cpu().numpy()
+    pivot = np.median(np.asarray(positions, dtype=np.float64), axis=0)
+    return pivot + up * float(pivot_height)
+
+
+def make_look_at_camera(cam, center_world, target_world, up_hint):
+    center = np.asarray(center_world, dtype=np.float64)
+    target = np.asarray(target_world, dtype=np.float64)
+    up_hint = normalize_np(up_hint)
+
+    forward = normalize_np(target - center, fallback=camera_axes_world(cam)[2])
+    right = np.cross(up_hint, forward)
+    if np.linalg.norm(right) < 1.0e-7:
+        right = camera_axes_world(cam)[0]
+    right = normalize_np(right, fallback=camera_axes_world(cam)[0])
+    cam_up = normalize_np(np.cross(forward, right), fallback=up_hint)
+
+    # COLMAP camera coordinates use +z forward and +y downward.
+    w2c_rot = np.stack([right, -cam_up, forward], axis=0)
+    w2c_t = -w2c_rot @ center
+
+    out = copy.copy(cam)
+    out.R = w2c_rot.T.astype(np.float32)
+    out.T = w2c_t.astype(np.float32)
+    out.world_view_transform = torch.tensor(
+        getWorld2View2(out.R, out.T, out.trans, out.scale),
+        dtype=torch.float32,
+        device=cam.world_view_transform.device,
+    ).transpose(0, 1)
+    out.projection_matrix = getProjectionMatrix(
+        znear=out.znear,
+        zfar=out.zfar,
+        fovX=out.FoVx,
+        fovY=out.FoVy,
+    ).transpose(0, 1).to(device=out.world_view_transform.device)
+    out.full_proj_transform = (
+        out.world_view_transform.unsqueeze(0)
+        .bmm(out.projection_matrix.unsqueeze(0))
+        .squeeze(0)
+    )
+    out.camera_center = out.world_view_transform.inverse()[3, :3]
+    return out
+
+
+def make_motion_camera(cam, base_grid, args, frame_idx, frame_count):
+    if args.camera_motion == "none":
+        return cam
+
+    up = normalize_np(base_grid["up"])
+    base_center = cam.camera_center.detach().cpu().numpy().astype(np.float64)
+    right, _, forward = camera_axes_world(cam)
+    pivot = estimate_motion_pivot(
+        cam,
+        base_grid,
+        pivot_world=args.camera_motion_pivot_world,
+        pivot_height=args.camera_motion_pivot_height,
+    )
+    progress = 0.0 if frame_count <= 1 else float(frame_idx) / float(frame_count - 1)
+    if not args.camera_motion_linear:
+        progress = progress * progress * (3.0 - 2.0 * progress)
+
+    center = (
+        base_center
+        + right * float(args.camera_motion_side) * progress
+        + up * float(args.camera_motion_up) * progress
+        + forward * float(args.camera_motion_forward) * progress
+    )
+    return make_look_at_camera(cam, center, pivot, up)
+
+
 def rebuild_visible_water_grid(args, scene_xyz, camera_positions, base_grid, probe_cams):
     """Fallback for scenes where global floor heuristics put water off-screen."""
     best_grid = base_grid
@@ -676,6 +782,14 @@ def ensure_optional_args(args):
         "rain_blend_strength": 1.0,
         "no_rain_brightness_adjust": False,
         "rain_target_brightness": 0.85,
+        "camera_motion": "none",
+        "camera_motion_side": 0.7,
+        "camera_motion_up": 0.35,
+        "camera_motion_forward": 0.0,
+        "camera_motion_pivot_world": None,
+        "camera_motion_pivot_height": 0.65,
+        "camera_motion_linear": False,
+        "no_render_cache": False,
     }
     for key, value in defaults.items():
         if not hasattr(args, key):
@@ -699,6 +813,22 @@ def main():
                         help="do not create GIF/APNG/MP4 previews after rendering")
     parser.add_argument("--preview_width", default=900, type=int,
                         help="width used for generated video previews; <=0 keeps original size")
+    parser.add_argument("--no_render_cache", action="store_true",
+                        help="disable fixed-camera scene/depth/occluder caching")
+    parser.add_argument("--camera_motion", default="none", choices=["none", "side_up"],
+                        help="render a virtual moving camera path from each selected view")
+    parser.add_argument("--camera_motion_side", default=0.7, type=float,
+                        help="world-space side movement amount for --camera_motion side_up")
+    parser.add_argument("--camera_motion_up", default=0.35, type=float,
+                        help="world-space upward movement amount for --camera_motion side_up")
+    parser.add_argument("--camera_motion_forward", default=0.0, type=float,
+                        help="world-space forward dolly amount along the starting camera forward axis")
+    parser.add_argument("--camera_motion_pivot_world", nargs=3, default=None, type=float,
+                        help="explicit look-at pivot in world coordinates; defaults to center-ray water hit plus height")
+    parser.add_argument("--camera_motion_pivot_height", default=0.65, type=float,
+                        help="height above water plane for the auto look-at pivot")
+    parser.add_argument("--camera_motion_linear", action="store_true",
+                        help="use linear camera motion instead of smoothstep easing")
 
     parser.add_argument("--water_npz", default="", type=str,
                         help="prepared water_gaussians.npz; if set, reuse these Gaussians instead of rebuilding the grid")
@@ -897,7 +1027,11 @@ def main():
     ensure_optional_args(args)
     safe_state(args.quiet)
 
-    from rendering.water_compose import render_water_effect
+    from rendering.water_compose import (
+        build_occlusion_cache,
+        build_scene_cache,
+        render_water_effect,
+    )
     from scene import Scene
     from scene.gaussian_model import GaussianModel
 
@@ -1022,6 +1156,23 @@ def main():
                 "tangent_x": [float(v) for v in base_grid["tangent_x"]],
                 "tangent_y": [float(v) for v in base_grid["tangent_y"]],
                 "source_npz": base_grid.get("source_npz", ""),
+            },
+            "camera_motion": {
+                "mode": args.camera_motion,
+                "side": float(args.camera_motion_side),
+                "up": float(args.camera_motion_up),
+                "forward": float(args.camera_motion_forward),
+                "pivot_world": (
+                    None if args.camera_motion_pivot_world is None
+                    else [float(v) for v in args.camera_motion_pivot_world]
+                ),
+                "pivot_height": float(args.camera_motion_pivot_height),
+                "linear": bool(args.camera_motion_linear),
+            },
+            "render_cache": {
+                "enabled": (not bool(args.no_render_cache)) and args.camera_motion == "none",
+                "scene": True,
+                "occlusion": args.occlusion_mode == "height",
             },
             "events": [event_to_json(event) for event in events],
             "random_ripples": {
@@ -1198,16 +1349,44 @@ def main():
         }
 
         dt = 1.0 / max(float(args.fps), 1.0e-6)
+        use_render_cache = (not args.no_render_cache) and args.camera_motion == "none"
+        if args.camera_motion != "none" and not args.no_render_cache:
+            print("Render cache disabled for camera motion: camera pose changes every frame")
         for view_idx in args.view_indices:
             cam = cams[int(view_idx)]
-            view_dir = os.path.join(out_root, f"{args.view_set}_{view_idx:03d}_{cam.image_name}")
+            motion_tag = "" if args.camera_motion == "none" else f"_{args.camera_motion}"
+            view_dir = os.path.join(out_root, f"{args.view_set}_{view_idx:03d}_{cam.image_name}{motion_tag}")
             os.makedirs(view_dir, exist_ok=True)
             debug_dir = os.path.join(view_dir, "debug")
             if args.debug_maps:
                 os.makedirs(debug_dir, exist_ok=True)
+            if args.camera_motion != "none":
+                pivot = estimate_motion_pivot(
+                    cam,
+                    base_grid,
+                    pivot_world=args.camera_motion_pivot_world,
+                    pivot_height=args.camera_motion_pivot_height,
+                )
+                print(
+                    f"Camera motion for view {view_idx}: mode={args.camera_motion}, "
+                    f"side={args.camera_motion_side}, up={args.camera_motion_up}, "
+                    f"pivot=({pivot[0]:.3f}, {pivot[1]:.3f}, {pivot[2]:.3f})"
+                )
+            scene_cache = None
+            occlusion_cache = None
+            if use_render_cache:
+                print(f"Building fixed-camera render cache for view {view_idx}")
+                scene_cache = build_scene_cache(cam, gaussians, pipe, bg)
+                if occluders is not None:
+                    occlusion_cache = build_occlusion_cache(cam, occluders, bg)
+                print(
+                    "Render cache ready: "
+                    f"scene=yes, occlusion={'yes' if occlusion_cache is not None else 'no'}"
+                )
 
             for frame_idx in tqdm(range(args.num_frames), desc=f"view {view_idx}"):
                 time_value = frame_idx * dt
+                frame_cam = make_motion_camera(cam, base_grid, args, frame_idx, args.num_frames)
                 water_gauss = ripple_fn(
                     render_base_grid,
                     events,
@@ -1254,7 +1433,7 @@ def main():
                         edge_fade=args.rain_edge_fade,
                     )
                 result = render_water_effect(
-                    cam,
+                    frame_cam,
                     gaussians,
                     pipe,
                     bg,
@@ -1266,6 +1445,8 @@ def main():
                     occluder_gauss=occluders,
                     splash_gauss=splash_gauss,
                     rain_gauss=rain_gauss,
+                    scene_cache=scene_cache,
+                    occlusion_cache=occlusion_cache,
                 )
                 save_rgb(result["image"], os.path.join(view_dir, f"{frame_idx:04d}.png"))
                 if args.debug_maps:

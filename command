@@ -47,3 +47,14 @@ cd /home/user/Desktop/RainyGS_tmp
   --ssr_steps 64 \
   --ssr_step 0.12 \
   --ssr_tol 0.08
+
+
+  .conda-env/bin/python render_water_ripples.py \
+  --view_indices 38 \
+  --camera_motion side_up \
+  --camera_motion_side 0.7 \
+  --camera_motion_up 0.35
+
+
+  .conda-env/bin/python render_water_ripples.py \
+  --occluder_min_height 0.10
