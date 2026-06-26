@@ -1,0 +1,62 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environments
+.conda-env/
+.venv/
+venv/
+env/
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Training, rendering, and experiment outputs
+output/
+outputs/
+logs/
+runs/
+wandb/
+tensorboard/
+
+# Local datasets and COLMAP reconstructions
+bicycle/images/
+bicycle/sparse/
+bicycle/poses_bounds.npy
+data/
+datasets/
+
+# Model checkpoints and generated Gaussian/data blobs
+*.ckpt
+*.pt
+*.pth
+*.ply
+*.npz
+*.npy
+
+# Generated media previews
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.gif
+
+# Build artifacts from CUDA/C++ extensions
+build/
+dist/
+*.egg-info/
+*.so
+*.o
+*.a
+submodules/*/build/
+
+# Keep repository documentation assets trackable.
+!assets/
+!assets/**
